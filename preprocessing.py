@@ -381,10 +381,10 @@ if __name__ == "__main__":
     # print(roc_stories[0].id, roc_stories[0].sentences)
 
     # 2) Novel example (you must set a real path)
-    novel_path = "dorian-gray.txt"
-    novel_units = load_novel_as_story_units(novel_path, unit_size=5, overlap=2)
-    print(f"Loaded {len(novel_units)} story units from novel.")
-    print("Example novel unit:")
-    for i in range(10):
-        print(novel_units[i].id, novel_units[i].sentences)
+    # novel_path = "dorian-gray.txt"
+    # novel_units = load_novel_as_story_units(novel_path, unit_size=5, overlap=2)
+    # print(f"Loaded {len(novel_units)} story units from novel.")
+    # print("Example novel unit:")
+    # for i in range(10):
+    #     print(novel_units[i].id, novel_units[i].sentences)
     pass
