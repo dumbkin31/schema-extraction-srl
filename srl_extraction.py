@@ -5,6 +5,7 @@ using the AllenNLP SRL (PropBank-style) model.
 
 Optimized version:
 - Uses batched SRL calls (predict_batch_json) instead of one call per sentence.
+- Normalizes predicates with WordNet Most Frequent Sense (MFS).
 
 Usage as a library:
     from preprocessing import load_novel_as_story_units
@@ -24,8 +25,15 @@ from typing import List, Dict, Any, Iterable, Tuple
 from allennlp.predictors.predictor import Predictor
 import allennlp_models.tagging  # registers SRL models
 
-from preprocessing import StoryUnit, load_novel_as_story_units
+from preprocessing import StoryUnit, load_novel_as_story_units, get_nlp
 
+# NEW: WordNet for most frequent sense
+import nltk
+from nltk.corpus import wordnet as wn
+
+# Make sure you've done this once in your environment:
+# >>> import nltk
+# >>> nltk.download('wordnet')
 
 SRL_MODEL_URL = (
     "https://storage.googleapis.com/allennlp-public-models/"
@@ -33,6 +41,7 @@ SRL_MODEL_URL = (
 )
 
 _predictor: Predictor | None = None
+_nlp = None  # spaCy nlp for lemmatization
 
 
 def get_srl_predictor() -> Predictor:
@@ -40,6 +49,38 @@ def get_srl_predictor() -> Predictor:
     if _predictor is None:
         _predictor = Predictor.from_path(SRL_MODEL_URL)
     return _predictor
+
+
+def get_lemmatizer():
+    """
+    Use the shared spaCy pipeline from preprocessing for lemmatization.
+    """
+    global _nlp
+    if _nlp is None:
+        _nlp = get_nlp()
+    return _nlp
+
+
+def get_mfs_for_verb(lemma: str) -> str:
+    """
+    Get the WordNet Most Frequent Sense (MFS) for a verb lemma.
+
+    Returns:
+        synset.name() if found, e.g. "meet.v.01"
+        otherwise falls back to the lowercase lemma itself.
+    """
+    if not lemma:
+        return ""
+    lemma = lemma.lower()
+    try:
+        synsets = wn.synsets(lemma, pos=wn.VERB)
+    except LookupError:
+        # WordNet not downloaded; fall back to lemma
+        return lemma
+    if not synsets:
+        return lemma
+    # synset.name() looks like "meet.v.01"
+    return synsets[0].name()
 
 
 # ============================================================
@@ -52,7 +93,9 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     a list of frames:
         [
           {
-            "predicate_text": str,
+            "predicate_text": str,    # surface form, e.g. "walking"
+            "predicate_lemma": str,   # lemma, e.g. "walk"
+            "predicate_sense": str,   # WordNet MFS, e.g. "walk.v.01"
             "predicate_index": int or None,
             "arguments": [{"role": str, "text": str}, ...]
           },
@@ -62,9 +105,19 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     tokens = result["words"]
     frames_out: List[Dict[str, Any]] = []
 
+    # --- get lemmas for tokens via spaCy ---
+    nlp = get_lemmatizer()
+    doc = nlp(" ".join(tokens))
+
+    if len(doc) == len(tokens):
+        lemmas = [t.lemma_ for t in doc]
+    else:
+        # fallback: crude normalization by lowercase
+        lemmas = [t.lower() for t in tokens]
+
     for verb_frame in result["verbs"]:
         tags = verb_frame["tags"]  # BIO tags like B-ARG0, I-ARG0, B-V, O, ...
-        verb = verb_frame["verb"]
+        verb_surface = verb_frame["verb"]
 
         # find predicate index (first B-V)
         pred_index = None
@@ -73,6 +126,16 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
                 pred_index = i
                 break
 
+        # choose lemma for predicate
+        if pred_index is not None and 0 <= pred_index < len(lemmas):
+            predicate_lemma = lemmas[pred_index]
+        else:
+            predicate_lemma = verb_surface.lower()
+
+        # NEW: map lemma to WordNet MFS sense
+        predicate_sense = get_mfs_for_verb(predicate_lemma)
+
+        # collect argument spans
         arguments: Dict[str, List[str]] = {}
         current_role = None
         current_tokens: List[str] = []
@@ -112,7 +175,12 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
                 args_list.append({"role": role, "text": span_text})
 
         frame = {
-            "predicate_text": verb,
+            # surface form (for readability / debugging)
+            "predicate_text": verb_surface,
+            # lemma (still useful if you need it)
+            "predicate_lemma": predicate_lemma,
+            # WordNet MFS sense ID for grouping
+            "predicate_sense": predicate_sense,
             "predicate_index": pred_index,
             "arguments": args_list,
         }
