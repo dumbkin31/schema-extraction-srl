@@ -1,10 +1,10 @@
 # srl_extraction.py
 """
 SRL-based predicate-argument extraction over StoryUnit objects
-using the AllenNLP SRL (PropBank-style) model.
+using a HuggingFace SRL (PropBank-style) model.
 
-Optimized version:
-- Uses batched SRL calls (predict_batch_json) instead of one call per sentence.
+This is a drop-in replacement for the previous AllenNLP-based
+implementation. The external API is preserved:
 
 Usage as a library:
     from preprocessing import load_novel_as_story_units
@@ -19,37 +19,123 @@ Usage as a script:
 
 import sys
 import json
-from typing import List, Dict, Any, Iterable, Tuple
+from typing import List, Dict, Any, Iterable, Tuple, Optional
 
-from allennlp.predictors.predictor import Predictor
-import allennlp_models.tagging  # registers SRL models
+import torch
+from transformers import AutoTokenizer, AutoModelForTokenClassification
 
 from preprocessing import StoryUnit, load_novel_as_story_units
 
 
-SRL_MODEL_URL = (
-    "https://storage.googleapis.com/allennlp-public-models/"
-    "structured-prediction-srl-bert.2020.12.15.tar.gz"
-)
+# You can change this to another SRL model if you prefer
+SRL_MODEL_NAME = "Shihao1202/bert-base-SRL-ontonotes"
 
-_predictor: Predictor | None = None
+_tokenizer: Optional[AutoTokenizer] = None
+_model: Optional[AutoModelForTokenClassification] = None
+_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def get_srl_predictor() -> Predictor:
-    global _predictor
-    if _predictor is None:
-        _predictor = Predictor.from_path(SRL_MODEL_URL)
-    return _predictor
+def _get_srl_model_and_tokenizer():
+    """
+    Lazy-load the tokenizer and model once and reuse.
+    """
+    global _tokenizer, _model
+    if _tokenizer is None or _model is None:
+        _tokenizer = AutoTokenizer.from_pretrained(SRL_MODEL_NAME)
+        _model = AutoModelForTokenClassification.from_pretrained(SRL_MODEL_NAME)
+        _model.to(_DEVICE)
+        _model.eval()
+    return _tokenizer, _model
 
 
 # ============================================================
 #  Core SRL parsing helpers
 # ============================================================
 
+def _token_labels_for_batch(sentences: List[str]) -> List[Dict[str, Any]]:
+    """
+    Run the SRL model on a batch of sentences and return an
+    AllenNLP-like structure:
+
+        {
+          "words": [...],
+          "verbs": [
+             {"verb": <predicate_text>, "tags": [tag_1, ..., tag_n]}
+          ]
+        }
+
+    For simplicity, we create a single frame per sentence using
+    all predicted SRL tags (ARG0, ARG1, ARGM-*, V, etc.).
+    """
+    tokenizer, model = _get_srl_model_and_tokenizer()
+
+    enc = tokenizer(
+        sentences,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+    )
+    enc = {k: v.to(_DEVICE) for k, v in enc.items()}
+
+    with torch.no_grad():
+        outputs = model(**enc)
+        logits = outputs.logits  # (batch, seq_len, num_labels)
+
+    id2label = model.config.id2label
+    batch_token_results: List[Dict[str, Any]] = []
+
+    input_ids = enc["input_ids"]
+    attention_mask = enc["attention_mask"]
+
+    for b_idx, sent in enumerate(sentences):
+        token_ids = input_ids[b_idx]
+        mask = attention_mask[b_idx]
+
+        pred_ids = logits[b_idx].argmax(-1)
+
+        words: List[str] = []
+        tags: List[str] = []
+
+        # Filter out special tokens and padding
+        for tid, mid, pid in zip(token_ids, mask, pred_ids):
+            if mid.item() == 0:
+                continue  # padding
+            tok = tokenizer.convert_ids_to_tokens(int(tid))
+
+            if tok in tokenizer.all_special_tokens:
+                continue  # [CLS], [SEP], etc.
+
+            label = id2label[int(pid)]
+
+            # Normalize token text (strip BPE prefixes if any)
+            if tok.startswith("##"):
+                tok = tok[2:]
+
+            words.append(tok)
+            tags.append(label)
+
+        # Derive predicate text from B-V / I-V tags
+        pred_tokens = [w for w, t in zip(words, tags) if t.endswith("V") or t.endswith("B-V") or t.endswith("I-V")]
+        predicate_text = " ".join(pred_tokens) if pred_tokens else ""
+
+        verb_frame = {
+            "verb": predicate_text,
+            "tags": tags,
+        }
+
+        batch_token_results.append({
+            "words": words,
+            "verbs": [verb_frame] if predicate_text else [],
+        })
+
+    return batch_token_results
+
+
 def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
-    Parse a single SRL prediction result from AllenNLP into
-    a list of frames:
+    Parse a single SRL prediction result (our HF-style AllenNLP-like dict)
+    into a list of frames:
+
         [
           {
             "predicate_text": str,
@@ -63,13 +149,13 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     frames_out: List[Dict[str, Any]] = []
 
     for verb_frame in result["verbs"]:
-        tags = verb_frame["tags"]  # BIO tags like B-ARG0, I-ARG0, B-V, O, ...
+        tags = verb_frame["tags"]  # tags like B-ARG0, I-ARG0, B-V, O, ...
         verb = verb_frame["verb"]
 
         # find predicate index (first B-V)
         pred_index = None
         for i, tag in enumerate(tags):
-            if tag == "B-V":
+            if tag.startswith("B-") and tag.endswith("V"):
                 pred_index = i
                 break
 
@@ -86,7 +172,7 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
             current_tokens = []
 
         for tok, tag in zip(tokens, tags):
-            if tag in {"O", "B-V", "I-V"}:
+            if tag == "O" or tag.endswith("V"):
                 flush_current()
                 continue
 
@@ -121,27 +207,29 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     return frames_out
 
 
+# ============================================================
+#  Public SRL API
+# ============================================================
+
 def extract_srl_from_sentence(sent_text: str) -> List[Dict[str, Any]]:
     """
-    Use SRL predictor to get predicate-argument structures for a single sentence.
-    (Still available for one-off calls; internally not used by the batched version.)
+    Get predicate-argument structures for a single sentence.
+
+    Returns:
+        List of frames in the format produced by _parse_srl_result.
     """
-    predictor = get_srl_predictor()
-    result = predictor.predict(sentence=sent_text)
-    return _parse_srl_result(result)
+    results = _token_labels_for_batch([sent_text])
+    if not results:
+        return []
+    return _parse_srl_result(results[0])
 
-
-# ============================================================
-#  Batched extraction over StoryUnits
-# ============================================================
 
 def extract_srl_from_story_units(
     story_units: Iterable[StoryUnit],
     batch_size: int = 32,
 ) -> List[Dict[str, Any]]:
     """
-    Run SRL-based extraction over a collection of StoryUnit objects,
-    using batched SRL calls.
+    Run SRL-based extraction over a collection of StoryUnit objects.
 
     Returns a list of dictionaries with:
         {
@@ -153,8 +241,6 @@ def extract_srl_from_story_units(
           "predicate_frames": [...],
         }
     """
-    predictor = get_srl_predictor()
-
     # 1) Flatten all sentences into a list with metadata
     sentence_meta: List[Tuple[str, str, int, str]] = []
     # each item: (unit_id, source, sentence_index, sentence_text)
@@ -171,18 +257,15 @@ def extract_srl_from_story_units(
 
     results: List[Dict[str, Any]] = []
 
-    # 2) Process in batches with predictor.predict_batch_json
+    # 2) Process in batches
     for batch_start in range(0, len(sentence_meta), batch_size):
         batch_meta = sentence_meta[batch_start: batch_start + batch_size]
         batch_sentences = [m[3] for m in batch_meta]
 
-        # AllenNLP expects a list of {"sentence": "..."} dicts
-        batch_inputs = [{"sentence": s} for s in batch_sentences]
-        batch_outputs = predictor.predict_batch_json(batch_inputs)
+        batch_token_results = _token_labels_for_batch(batch_sentences)
 
-        # 3) Pair each SRL result with its metadata and parse frames
         for (unit_id, source, sent_idx, sent_text), srl_result in zip(
-            batch_meta, batch_outputs
+            batch_meta, batch_token_results
         ):
             frames = _parse_srl_result(srl_result)
             if not frames:
