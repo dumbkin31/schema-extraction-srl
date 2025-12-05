@@ -29,7 +29,7 @@ from preprocessing import (
 )
 
 # from pos_extraction import extract_pos_from_story_units
-from dep_extraction import extract_dep_from_story_units
+# from dep_extraction import extract_dep_from_story_units
 from srl_extraction import extract_srl_from_story_units
 
 
@@ -73,13 +73,13 @@ def extract_schemas_from_novel(novel_path: str, out_dir: str):
     )
     print(f"[NOVEL] Loaded {len(novel_units)} novel story units.")
 
-    print("[NOVEL] POS-based extraction...")
-    novel_pos = extract_pos_from_story_units(novel_units)
-    save_json(novel_pos, os.path.join(out_dir, "novel_pos_schemas.json"))
+    # print("[NOVEL] POS-based extraction...")
+    # novel_pos = extract_pos_from_story_units(novel_units)
+    # save_json(novel_pos, os.path.join(out_dir, "novel_pos_schemas.json"))
 
-    print("[NOVEL] Dependency-based extraction...")
-    novel_dep = extract_dep_from_story_units(novel_units)
-    save_json(novel_dep, os.path.join(out_dir, "novel_dep_schemas.json"))
+    # print("[NOVEL] Dependency-based extraction...")
+    # novel_dep = extract_dep_from_story_units(novel_units)
+    # save_json(novel_dep, os.path.join(out_dir, "novel_dep_schemas.json"))
 
     print("[NOVEL] SRL-based extraction...")
     novel_srl = extract_srl_from_story_units(novel_units)
