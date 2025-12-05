@@ -84,46 +84,73 @@ def build_schemas(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     return story_schemas_raw, freq_counter
 
 
-def make_sorted_list(story_schemas_raw, freq_counter):
-    """Sort by length desc, then lexicographically, then by story_id."""
-    out = []
+def build_schema_groups(story_schemas_raw, freq_counter):
+    """
+    Input:
+        story_schemas_raw: {story_id: [schema_list]}
+        freq_counter: {tuple(schema): frequency}
+
+    Output:
+        grouped: {
+          (schema_tuple): {
+              "schema": [...],
+              "story_ids": [...],
+              "length": int,
+              "frequency": int
+          }
+        }
+    """
+    grouped = {}
+
     for sid, schema in story_schemas_raw.items():
-        out.append({
-            "story_id": sid,
-            "schema": schema,
-            "length": len(schema),
-            "frequency": freq_counter[tuple(schema)]
-        })
+        key = tuple(schema)
+        if key not in grouped:
+            grouped[key] = {
+                "schema": list(key),
+                "story_ids": [],
+                "length": len(key),
+                "frequency": freq_counter[key],
+            }
+        grouped[key]["story_ids"].append(sid)
+
+    return grouped
+
+
+def make_schema_list_sorted(grouped):
+    """
+    Sort by:
+      1. length (DESC)
+      2. schema lexicographically
+    """
+    out = list(grouped.values())
 
     out.sort(
         key=lambda x: (
-            -x["length"],               # longer first
-            tuple(x["schema"]),         # alphabetically
-            x["story_id"]              # tie-break
+            -x["length"],             # longest schemas first
+            tuple(x["schema"])        # alphabetical
         )
     )
+
     return out
 
 
-def make_frequency_sorted_list(story_schemas_raw, freq_counter):
-    """Sort by frequency desc, then length desc, then lexicographically."""
-    out = []
-    for sid, schema in story_schemas_raw.items():
-        out.append({
-            "story_id": sid,
-            "schema": schema,
-            "length": len(schema),
-            "frequency": freq_counter[tuple(schema)]
-        })
+def make_schema_list_by_frequency(grouped):
+    """
+    Sort by:
+      1. frequency (DESC)
+      2. length (DESC)
+      3. lexicographically
+    """
+    out = list(grouped.values())
 
     out.sort(
         key=lambda x: (
-            -x["frequency"],            # most frequent first
-            -x["length"],               # longer schemas first
-            tuple(x["schema"]),         # alphabetical
-            x["story_id"]               # tie-break
+            -x["frequency"],          # most common schemas first
+            -x["length"],             # longer ones first within freq tier
+            tuple(x["schema"])        # alphabetical
         )
     )
+
     return out
 
 
@@ -138,14 +165,17 @@ if __name__ == "__main__":
     entries = load_predicate_entries(in_path)
     story_schemas_raw, freq_counter = build_schemas(entries)
 
+    # NEW: Group schemas so they are not repeated per story
+    grouped = build_schema_groups(story_schemas_raw, freq_counter)
+
     # --- File 1: sorted by length + alphabetic ---
-    sorted_schemas = make_sorted_list(story_schemas_raw, freq_counter)
-    with open(out_base + "_sorted.json", "w", encoding="utf-8") as f:
+    sorted_schemas = make_schema_list_sorted(grouped)
+    with open(out_base + "_schemas_sorted.json", "w", encoding="utf-8") as f:
         json.dump(sorted_schemas, f, indent=2, ensure_ascii=False)
-    print(f"Wrote length+alphabetically sorted file → {out_base}_sorted.json")
+    print(f"Wrote schema-length-sorted file → {out_base}_schemas_sorted.json")
 
     # --- File 2: sorted by frequency ---
-    freq_schemas = make_frequency_sorted_list(story_schemas_raw, freq_counter)
-    with open(out_base + "_by_frequency.json", "w", encoding="utf-8") as f:
+    freq_schemas = make_schema_list_by_frequency(grouped)
+    with open(out_base + "_schemas_by_frequency.json", "w", encoding="utf-8") as f:
         json.dump(freq_schemas, f, indent=2, ensure_ascii=False)
-    print(f"Wrote frequency-sorted file → {out_base}_by_frequency.json")
+    print(f"Wrote schema-frequency-sorted file → {out_base}_schemas_by_frequency.json")

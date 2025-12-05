@@ -3,6 +3,9 @@
 SRL-based predicate-argument extraction over StoryUnit objects
 using the AllenNLP SRL (PropBank-style) model.
 
+Optimized version:
+- Uses batched SRL calls (predict_batch_json) instead of one call per sentence.
+
 Usage as a library:
     from preprocessing import load_novel_as_story_units
     from srl_extraction import extract_srl_from_story_units
@@ -16,7 +19,7 @@ Usage as a script:
 
 import sys
 import json
-from typing import List, Dict, Any, Iterable
+from typing import List, Dict, Any, Iterable, Tuple
 
 from allennlp.predictors.predictor import Predictor
 import allennlp_models.tagging  # registers SRL models
@@ -39,16 +42,23 @@ def get_srl_predictor() -> Predictor:
     return _predictor
 
 
-def extract_srl_from_sentence(sent_text: str) -> List[Dict[str, Any]]:
+# ============================================================
+#  Core SRL parsing helpers
+# ============================================================
+
+def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
-    Use SRL predictor to get predicate-argument structures.
-    Returns a list of frames, each with:
-        - predicate_text
-        - predicate_index
-        - arguments: [{role, text}]
+    Parse a single SRL prediction result from AllenNLP into
+    a list of frames:
+        [
+          {
+            "predicate_text": str,
+            "predicate_index": int or None,
+            "arguments": [{"role": str, "text": str}, ...]
+          },
+          ...
+        ]
     """
-    predictor = get_srl_predictor()
-    result = predictor.predict(sentence=sent_text)
     tokens = result["words"]
     frames_out: List[Dict[str, Any]] = []
 
@@ -111,37 +121,88 @@ def extract_srl_from_sentence(sent_text: str) -> List[Dict[str, Any]]:
     return frames_out
 
 
+def extract_srl_from_sentence(sent_text: str) -> List[Dict[str, Any]]:
+    """
+    Use SRL predictor to get predicate-argument structures for a single sentence.
+    (Still available for one-off calls; internally not used by the batched version.)
+    """
+    predictor = get_srl_predictor()
+    result = predictor.predict(sentence=sent_text)
+    return _parse_srl_result(result)
+
+
+# ============================================================
+#  Batched extraction over StoryUnits
+# ============================================================
+
 def extract_srl_from_story_units(
     story_units: Iterable[StoryUnit],
+    batch_size: int = 32,
 ) -> List[Dict[str, Any]]:
     """
-    Run SRL-based extraction over a collection of StoryUnit objects.
+    Run SRL-based extraction over a collection of StoryUnit objects,
+    using batched SRL calls.
+
     Returns a list of dictionaries with:
-        unit_id, source, sentence_index, sentence_text, method, predicate_frames
+        {
+          "unit_id": <StoryUnit.id>,
+          "source": <StoryUnit.source>,
+          "sentence_index": <int>,
+          "sentence_text": <str>,
+          "method": "srl",
+          "predicate_frames": [...],
+        }
     """
-    results: List[Dict[str, Any]] = []
+    predictor = get_srl_predictor()
+
+    # 1) Flatten all sentences into a list with metadata
+    sentence_meta: List[Tuple[str, str, int, str]] = []
+    # each item: (unit_id, source, sentence_index, sentence_text)
 
     for unit in story_units:
         for sent_idx, sent_text in enumerate(unit.sentences):
             text = sent_text.strip()
             if not text:
                 continue
+            sentence_meta.append((unit.id, unit.source, sent_idx, text))
 
-            frames = extract_srl_from_sentence(text)
+    if not sentence_meta:
+        return []
+
+    results: List[Dict[str, Any]] = []
+
+    # 2) Process in batches with predictor.predict_batch_json
+    for batch_start in range(0, len(sentence_meta), batch_size):
+        batch_meta = sentence_meta[batch_start: batch_start + batch_size]
+        batch_sentences = [m[3] for m in batch_meta]
+
+        # AllenNLP expects a list of {"sentence": "..."} dicts
+        batch_inputs = [{"sentence": s} for s in batch_sentences]
+        batch_outputs = predictor.predict_batch_json(batch_inputs)
+
+        # 3) Pair each SRL result with its metadata and parse frames
+        for (unit_id, source, sent_idx, sent_text), srl_result in zip(
+            batch_meta, batch_outputs
+        ):
+            frames = _parse_srl_result(srl_result)
             if not frames:
                 continue
 
             results.append({
-                "unit_id": unit.id,
-                "source": unit.source,
+                "unit_id": unit_id,
+                "source": source,
                 "sentence_index": sent_idx,
-                "sentence_text": text,
+                "sentence_text": sent_text,
                 "method": "srl",
                 "predicate_frames": frames,
             })
 
     return results
 
+
+# ============================================================
+#  CLI entrypoint (still novel-focused)
+# ============================================================
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
