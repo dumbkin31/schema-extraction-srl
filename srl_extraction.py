@@ -28,7 +28,8 @@ from preprocessing import StoryUnit, load_novel_as_story_units
 
 
 # You can change this to another SRL model if you prefer
-SRL_MODEL_NAME = "Shihao1202/bert-base-SRL-ontonotes"
+SRL_MODEL_NAME = "dannashao/bert-base-uncased-finetuned-srl_arg"
+
 
 _tokenizer: Optional[AutoTokenizer] = None
 _model: Optional[AutoModelForTokenClassification] = None
@@ -54,8 +55,7 @@ def _get_srl_model_and_tokenizer():
 
 def _token_labels_for_batch(sentences: List[str]) -> List[Dict[str, Any]]:
     """
-    Run the SRL model on a batch of sentences and return an
-    AllenNLP-like structure:
+    Run the SRL model on a batch of sentences and return a structure:
 
         {
           "words": [...],
@@ -64,8 +64,9 @@ def _token_labels_for_batch(sentences: List[str]) -> List[Dict[str, Any]]:
           ]
         }
 
-    For simplicity, we create a single frame per sentence using
-    all predicted SRL tags (ARG0, ARG1, ARGM-*, V, etc.).
+    We are deliberately *lenient* about how predicates are encoded:
+    - We don't require tags like B-V.
+    - We always create exactly ONE frame per sentence.
     """
     tokenizer, model = _get_srl_model_and_tokenizer()
 
@@ -114,18 +115,16 @@ def _token_labels_for_batch(sentences: List[str]) -> List[Dict[str, Any]]:
             words.append(tok)
             tags.append(label)
 
-        # Derive predicate text from B-V / I-V tags
-        pred_tokens = [w for w, t in zip(words, tags) if t.endswith("V") or t.endswith("B-V") or t.endswith("I-V")]
-        predicate_text = " ".join(pred_tokens) if pred_tokens else ""
-
+        # We no longer require any specific predicate tag here.
+        # We ALWAYS create a single "verb frame" per sentence.
         verb_frame = {
-            "verb": predicate_text,
+            "verb": "",   # will fill in later in _parse_srl_result
             "tags": tags,
         }
 
         batch_token_results.append({
             "words": words,
-            "verbs": [verb_frame] if predicate_text else [],
+            "verbs": [verb_frame],
         })
 
     return batch_token_results
@@ -133,8 +132,7 @@ def _token_labels_for_batch(sentences: List[str]) -> List[Dict[str, Any]]:
 
 def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
-    Parse a single SRL prediction result (our HF-style AllenNLP-like dict)
-    into a list of frames:
+    Parse a single SRL prediction result into a list of frames:
 
         [
           {
@@ -144,21 +142,41 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
           },
           ...
         ]
+
+    This is made robust to different label schemes:
+    - Works with "B-ARG0"/"I-ARG0" style tags.
+    - Also works if labels are just "ARG0" / "ARG1" / "PRED" / etc.
     """
     tokens = result["words"]
     frames_out: List[Dict[str, Any]] = []
 
     for verb_frame in result["verbs"]:
-        tags = verb_frame["tags"]  # tags like B-ARG0, I-ARG0, B-V, O, ...
-        verb = verb_frame["verb"]
+        tags = verb_frame["tags"]
 
-        # find predicate index (first B-V)
+        # ---------- 1) Find predicate index heuristically ----------
         pred_index = None
+
+        # Prefer explicit "V" / "PRED" style labels if they exist
         for i, tag in enumerate(tags):
-            if tag.startswith("B-") and tag.endswith("V"):
+            t_lower = tag.lower()
+            if "v" in t_lower or "pred" in t_lower or "root" in t_lower:
                 pred_index = i
                 break
 
+        # Fallback: first non-"O" tag
+        if pred_index is None:
+            for i, tag in enumerate(tags):
+                if tag != "O":
+                    pred_index = i
+                    break
+
+        # Fallback: just pick the middle token if all else fails
+        if pred_index is None and tokens:
+            pred_index = len(tokens) // 2
+
+        predicate_text = tokens[pred_index] if (pred_index is not None and tokens) else ""
+
+        # ---------- 2) Collect arguments ----------
         arguments: Dict[str, List[str]] = {}
         current_role = None
         current_tokens: List[str] = []
@@ -172,14 +190,38 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
             current_tokens = []
 
         for tok, tag in zip(tokens, tags):
-            if tag == "O" or tag.endswith("V"):
+            # Skip purely "outside" tokens that are clearly not arguments
+            if tag == "O":
                 flush_current()
                 continue
 
+            # Try to interpret BIO-style tags ("B-ARG0" / "I-ARG0")
+            role = None
+            prefix = None
+
             if "-" in tag:
-                prefix, role = tag.split("-", 1)
+                maybe_prefix, maybe_role = tag.split("-", 1)
+                if maybe_prefix in {"B", "I"}:
+                    prefix = maybe_prefix
+                    role = maybe_role
+                else:
+                    # Not a BIO prefix; treat whole tag as role
+                    prefix = "B"
+                    role = tag
             else:
-                prefix, role = "O", None
+                # No "-", so treat the whole tag as a role
+                prefix = "B"
+                role = tag
+
+            if role is None:
+                flush_current()
+                continue
+
+            # We *also* don't want to treat predicate labels as arguments,
+            # so ignore tags that look like "V" or "PRED" when collecting args.
+            if "v" in role.lower() or "pred" in role.lower() or "root" in role.lower():
+                flush_current()
+                continue
 
             if prefix == "B":
                 flush_current()
@@ -197,15 +239,16 @@ def _parse_srl_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
             for span_text in spans:
                 args_list.append({"role": role, "text": span_text})
 
+        # If there are literally no arguments, we can still keep the frame,
+        # but your schema code might choose to drop it.
         frame = {
-            "predicate_text": verb,
+            "predicate_text": predicate_text,
             "predicate_index": pred_index,
             "arguments": args_list,
         }
         frames_out.append(frame)
 
     return frames_out
-
 
 # ============================================================
 #  Public SRL API
