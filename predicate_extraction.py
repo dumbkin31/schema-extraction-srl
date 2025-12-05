@@ -46,7 +46,7 @@ def save_json(obj, path: str):
 def extract_schemas_from_roc(roc_path: str, out_dir: str):
     print(f"[ROC] Loading ROCStories from: {roc_path}")
     roc_units_all: List[StoryUnit] = load_rocstories(roc_path)
-    roc_units = roc_units_all[:1000]  # or 500, etc.
+    roc_units = roc_units_all[:10000]  # or 500, etc.
     print(f"[ROC] Loaded {len(roc_units)} ROC story units.")
 
     # print("[ROC] POS-based extraction...")

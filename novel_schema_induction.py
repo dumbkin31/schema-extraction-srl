@@ -14,6 +14,7 @@ We:
       - Extract its core arguments (ARG0, ARG1, ARG2, ...).
       - Normalize each argument text into a simple "character" key
         (surface-based heuristic, no full coref).
+      - **Remove generic "stop" predicates (be, have, go, etc.) by lemma.**
       - For each character, append the predicate token to that character's
         event sequence in the order it appears in the novel.
 
@@ -70,6 +71,17 @@ from typing import Dict, List, Any, Tuple
 
 
 # ------------------------------------------------------------
+# Generic verb stoplist (on lemmas)
+# ------------------------------------------------------------
+
+GENERIC_VERBS = {
+    "be", "have", "do", "get", "go", "come", "make", "say",
+    "think", "know", "see", "want", "need", "can", "could",
+    "would", "will", "shall", "may", "might", "must"
+}
+
+
+# ------------------------------------------------------------
 # Helpers for loading + predicate token extraction
 # ------------------------------------------------------------
 
@@ -120,6 +132,18 @@ def extract_predicate_token(frame: Dict[str, Any]) -> str:
     if lemma:
         return lemma.strip().lower()
 
+    return frame.get("predicate_text", "").strip().lower()
+
+
+def extract_predicate_lemma(frame: Dict[str, Any]) -> str:
+    """
+    Lemma used for stop-predicate filtering.
+
+    Prefer predicate_lemma; fallback to lowercase predicate_text.
+    """
+    lemma = frame.get("predicate_lemma")
+    if lemma:
+        return lemma.strip().lower()
     return frame.get("predicate_text", "").strip().lower()
 
 
@@ -188,22 +212,19 @@ def extract_core_arguments(frame: Dict[str, Any]) -> List[str]:
 
 
 # ------------------------------------------------------------
-# Build character timelines
+# Build character timelines (GLOBAL only, with stop-predicate removal)
 # ------------------------------------------------------------
 
 def build_character_timelines(entries: List[Dict[str, Any]]) -> Dict[str, List[str]]:
     """
-    Build per-character predicate sequences.
+    Build per-character predicate sequences (global across the novel).
 
-    We iterate through the SRL entries in the given order
-    (which should follow the novel text order), and for each
-    predicate frame:
-
-      - extract the predicate token (sense/lemma/text)
-      - extract its core arguments (ARG0/ARG1/ARG2...)
-      - for each core argument:
-           normalize the argument into a "character" key
-           and append the predicate token to that character's sequence
+    For each SRL predicate frame:
+      - skip if the lemma is a generic "stop" verb (be, have, etc.)
+      - extract predicate token (sense/lemma/text)
+      - extract its core arguments
+      - for each core argument, normalize to a character key
+        and append the predicate token to that character's sequence
 
     A single predicate may update multiple characters' sequences
     if it links them (e.g., "John met Mary").
@@ -219,6 +240,14 @@ def build_character_timelines(entries: List[Dict[str, Any]]) -> Dict[str, List[s
             continue
 
         for frame in frames:
+            lemma = extract_predicate_lemma(frame)
+            if not lemma:
+                continue
+
+            # Stop predicate removal (generic verbs)
+            if lemma in GENERIC_VERBS:
+                continue
+
             pred_token = extract_predicate_token(frame)
             if not pred_token:
                 continue
@@ -375,7 +404,7 @@ def main():
     entries = load_srl_entries(in_path)
     print(f"[NOVEL] Loaded {len(entries)} SRL sentence entries.")
 
-    print("[NOVEL] Building character timelines...")
+    print("[NOVEL] Building character timelines with stop-predicate removal...")
     character_timelines = build_character_timelines(entries)
     print(f"[NOVEL] Identified {len(character_timelines)} character/entity timelines.")
 

@@ -6,6 +6,7 @@ using the AllenNLP SRL (PropBank-style) model.
 Optimized version:
 - Uses batched SRL calls (predict_batch_json) instead of one call per sentence.
 - Normalizes predicates with WordNet Most Frequent Sense (MFS).
+- NEW: Automatically uses CUDA (GPU) if available, else CPU.
 
 Usage as a library:
     from preprocessing import load_novel_as_story_units
@@ -31,6 +32,9 @@ from preprocessing import StoryUnit, load_novel_as_story_units, get_nlp
 import nltk
 from nltk.corpus import wordnet as wn
 
+# NEW: Torch for GPU detection
+import torch
+
 # Make sure you've done this once in your environment:
 # >>> import nltk
 # >>> nltk.download('wordnet')
@@ -44,10 +48,33 @@ _predictor: Predictor | None = None
 _nlp = None  # spaCy nlp for lemmatization
 
 
+def _get_cuda_device() -> int:
+    """
+    Return the appropriate cuda_device index for AllenNLP Predictor:
+
+    - 0 if CUDA is available
+    - -1 if CUDA is not available or torch is misconfigured
+    """
+    try:
+        if torch.cuda.is_available():
+            return 0
+    except Exception:
+        # If something goes wrong with CUDA detection, fall back to CPU.
+        pass
+    return -1
+
+
 def get_srl_predictor() -> Predictor:
+    """
+    Lazily load the SRL predictor.
+
+    NEW: Automatically chooses GPU if available (cuda_device=0),
+    otherwise runs on CPU (cuda_device=-1).
+    """
     global _predictor
     if _predictor is None:
-        _predictor = Predictor.from_path(SRL_MODEL_URL)
+        cuda_device = _get_cuda_device()
+        _predictor = Predictor.from_path(SRL_MODEL_URL, cuda_device=cuda_device)
     return _predictor
 
 
@@ -207,31 +234,25 @@ def extract_srl_from_story_units(
     story_units: Iterable[StoryUnit],
     batch_size: int = 32,
 ) -> List[Dict[str, Any]]:
-    """
-    Run SRL-based extraction over a collection of StoryUnit objects,
-    using batched SRL calls.
-
-    Returns a list of dictionaries with:
-        {
-          "unit_id": <StoryUnit.id>,
-          "source": <StoryUnit.source>,
-          "sentence_index": <int>,
-          "sentence_text": <str>,
-          "method": "srl",
-          "predicate_frames": [...],
-        }
-    """
     predictor = get_srl_predictor()
 
-    # 1) Flatten all sentences into a list with metadata
     sentence_meta: List[Tuple[str, str, int, str]] = []
     # each item: (unit_id, source, sentence_index, sentence_text)
+
+    MAX_TOKENS = 400  # safety margin under BERT’s 512
 
     for unit in story_units:
         for sent_idx, sent_text in enumerate(unit.sentences):
             text = sent_text.strip()
             if not text:
                 continue
+
+            # NEW: skip sentences that are too long
+            if len(text.split()) > MAX_TOKENS:
+                # optionally print/log once in a while
+                # print(f"[SRL] Skipping overlong sentence ({len(text.split())} tokens) in {unit.id}")
+                continue
+
             sentence_meta.append((unit.id, unit.source, sent_idx, text))
 
     if not sentence_meta:
@@ -239,16 +260,13 @@ def extract_srl_from_story_units(
 
     results: List[Dict[str, Any]] = []
 
-    # 2) Process in batches with predictor.predict_batch_json
     for batch_start in range(0, len(sentence_meta), batch_size):
         batch_meta = sentence_meta[batch_start: batch_start + batch_size]
         batch_sentences = [m[3] for m in batch_meta]
 
-        # AllenNLP expects a list of {"sentence": "..."} dicts
         batch_inputs = [{"sentence": s} for s in batch_sentences]
         batch_outputs = predictor.predict_batch_json(batch_inputs)
 
-        # 3) Pair each SRL result with its metadata and parse frames
         for (unit_id, source, sent_idx, sent_text), srl_result in zip(
             batch_meta, batch_outputs
         ):
@@ -266,6 +284,7 @@ def extract_srl_from_story_units(
             })
 
     return results
+
 
 
 # ============================================================
